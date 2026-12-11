@@ -867,6 +867,101 @@ def enrich_lob_with_ai_and_micro(lob: dict, user_sub: str) -> dict:
     return lob
 
 
+
+@app.get("/api/stock/kline/{stock_id}")
+def api_stock_kline(stock_id: str, request: Request, days: int = 90):
+    require_sso(request)
+    days = max(30, min(180, int(days)))
+    df = get_stock_df(stock_id, adjusted=True)
+    conn = get_db_conn()
+    conn.row_factory = sqlite3.Row
+    prow = conn.execute("SELECT name, group_name FROM stock_pool WHERE stock_id=?", (stock_id,)).fetchone()
+    mrow = conn.execute("SELECT * FROM supply_chain_models WHERE target_id=?", (stock_id,)).fetchone()
+    all_sigs = [float(r[0] or 0.5) for r in conn.execute("SELECT latest_signal FROM supply_chain_models").fetchall()]
+    pnames = dict(conn.execute("SELECT stock_id, name FROM stock_pool").fetchall())
+    conn.close()
+
+    sname = prow["name"] if prow else stock_id
+    sgrp = (prow["group_name"] or "上市") if prow else "上市"
+
+    if df.empty:
+        return {"stock_id": stock_id, "name": sname, "group_name": sgrp, "bars": [], "summary": {}}
+
+    # 盤中時若 LIVE_STATE 有今日即時價，自動接上或更新今日即時 K 棒
+    with LIVE_LOCK:
+        lq = dict(LIVE_STATE.get("quotes", {})).get(stock_id)
+        is_rt = bool(LIVE_STATE.get("is_intraday", False))
+    tw_today = get_tw_now().strftime("%Y-%m-%d")
+    if is_rt and lq and float(lq.get("price", 0)) > 0:
+        dt_today = pd.to_datetime(tw_today)
+        rt_row = pd.DataFrame(
+            {"open": [lq["open"]], "high": [lq["high"]], "low": [lq["low"]], "close": [lq["price"]], "volume": [lq["volume"]], "adj_factor": [1.0]},
+            index=[dt_today],
+        )
+        if dt_today in df.index:
+            df.loc[dt_today, ["open", "high", "low", "close", "volume"]] = rt_row.iloc[0][["open", "high", "low", "close", "volume"]]
+        else:
+            df = pd.concat([df, rt_row]).sort_index()
+
+    c = df["close"].astype(float)
+    df["ma5"] = c.rolling(5, min_periods=1).mean()
+    df["ma10"] = c.rolling(10, min_periods=1).mean()
+    df["ma20"] = c.rolling(20, min_periods=1).mean()
+    df["ma60"] = c.rolling(60, min_periods=1).mean()
+    delta = c.diff()
+    gain = delta.where(delta > 0, 0.0).rolling(14, min_periods=5).mean()
+    loss = (-delta.where(delta < 0, 0.0)).rolling(14, min_periods=5).mean()
+    df["rsi14"] = 100.0 - (100.0 / (1.0 + gain / (loss + 1e-6)))
+
+    ai_map = {}
+    if mrow and mrow["chart_json"]:
+        for pt in json.loads(mrow["chart_json"]):
+            ai_map[pt["date"]] = pt
+
+    tail_df = df.tail(days)
+    bars = []
+    for dt_idx, r in tail_df.iterrows():
+        d_s = dt_idx.strftime("%Y-%m-%d")
+        ap = ai_map.get(d_s, {})
+        bars.append({
+            "date": d_s,
+            "open": round(float(r["open"]), 2),
+            "close": round(float(r["close"]), 2),
+            "low": round(float(r["low"]), 2),
+            "high": round(float(r["high"]), 2),
+            "volume": round(float(r["volume"]) / 1000.0, 1),  # 轉為張數
+            "ma5": round(float(r["ma5"]), 2),
+            "ma10": round(float(r["ma10"]), 2),
+            "ma20": round(float(r["ma20"]), 2),
+            "ma60": round(float(r["ma60"]), 2),
+            "rsi14": round(float(r["rsi14"]), 1) if not np.isnan(r["rsi14"]) else 50.0,
+            "ai_conv": round(float(ap["ai_conviction"]) * 100.0, 1) if "ai_conviction" in ap else None,
+            "nn_sell": round(float(ap["nn_sell_prob"]) * 100.0, 1) if "nn_sell_prob" in ap else None,
+            "pos": int(ap.get("position", 0)) if ap else 0,
+        })
+
+    last_b = bars[-1]
+    prev_c = bars[-2]["close"] if len(bars) >= 2 else last_b["open"]
+    day_ret = round((last_b["close"] - prev_c) / prev_c * 100.0, 2) if prev_c > 0 else 0.0
+    ma_align = "🟢 多頭排列 (站上MA5/MA20)" if (last_b["close"] > last_b["ma5"] > last_b["ma20"]) else ("🔴 空頭弱勢 (破MA20)" if last_b["close"] < last_b["ma20"] else "🟡 均線震盪整理")
+
+    summary = {"close": last_b["close"], "day_ret_pct": day_ret, "ma5": last_b["ma5"], "ma10": last_b["ma10"], "ma20": last_b["ma20"], "ma60": last_b["ma60"], "rsi14": last_b["rsi14"], "ma_align": ma_align, "has_model": bool(mrow), "is_live": bool(is_rt and lq)}
+    if mrow:
+        lsig = float(mrow["latest_signal"] or 0.5)
+        rk = round(sum(1 for x in all_sigs if x <= lsig) / max(1, len(all_sigs)) * 100.0, 1)
+        u_list = json.loads(mrow["upstream_json"])
+        ch_s = f"{pnames.get(u_list[2], u_list[2])} ➔ {pnames.get(u_list[0], u_list[0])}" if len(u_list) >= 4 else ""
+        l_pt = json.loads(mrow["chart_json"])[-1] if mrow["chart_json"] else {}
+        srisk = float(l_pt.get("nn_sell_prob", 0.35)) * 100.0
+        tr_pct = float(np.clip(float(l_pt.get("prev_atr_14_pct", 0.025)) * 3.2, 0.080, 0.135))
+        verdict = "🟢 AI強看多・順勢偏多" if (rk >= 85 and lsig >= 0.53 and last_b["close"] >= last_b["ma20"] * 0.99) else ("🔴 高風險／偏弱觀望" if (srisk >= 55 or last_b["close"] < last_b["ma20"]) else "🟡 中性觀察・等候共振")
+        summary.update({
+            "ai_signal_pct": round(lsig * 100.0, 1), "rank_pct": rk, "sell_risk_pct": round(srisk, 1),
+            "atr_stop": round(last_b["close"] * (1.0 - tr_pct), 2), "trail_pct": round(tr_pct * 100.0, 1),
+            "upstream_chain": ch_s, "verdict": verdict,
+        })
+    return {"stock_id": stock_id, "name": sname, "group_name": sgrp, "bars": bars, "summary": summary}
+
 @app.get("/api/sim/lob/{stock_id}")
 def api_sim_lob(stock_id: str, request: Request):
     u = require_sso(request)
@@ -1313,7 +1408,7 @@ def web_dashboard(request: Request, code: Optional[str] = None, state: Optional[
     <script src="https://cdn.jsdelivr.net/npm/echarts@5.5.0/dist/echarts.min.js"></script>
 </head>
 <body class="bg-slate-950 text-slate-100 min-h-screen p-4 md:p-6 font-sans">
-    <div class="max-w-7xl mx-auto space-y-6">
+    <div class="max-w-[1580px] mx-auto space-y-6">
         <!-- 頂部狀態與時間軸控制列 -->
         <div class="bg-slate-900 border border-slate-700 rounded-xl p-5 flex flex-wrap justify-between items-center gap-4 shadow-lg">
             <div>
@@ -1337,119 +1432,132 @@ def web_dashboard(request: Request, code: Optional[str] = None, state: Optional[
             </div>
         </div>
 
-                <!-- 區塊 3：證交所微觀五檔委託簿 (LOB) 模擬下單 & 佇列排隊等待撮合中心 -->
-        <div class="bg-slate-900 border-2 border-sky-500/60 rounded-xl p-5 space-y-5 shadow-xl">
+                <!-- 區塊 3：證交所微觀五檔委託簿 (LOB) 模擬下單 & 日K技術線 + 自然神經決策並排戰情台 -->
+        <div class="bg-slate-900 border-2 border-sky-500/60 rounded-xl p-5 space-y-4 shadow-xl">
             <div class="flex flex-wrap justify-between items-center gap-2">
                 <div>
-                    <h2 class="text-xl font-bold text-sky-400">🏛️ 證交所微觀五檔委託簿 (LOB) 模擬下單 & 佇列排隊等待撮合中心</h2>
-                    <p class="text-xs text-slate-400 mt-0.5">嚴格遵循《Mathematical Finance》(Hambly et al., 2023 Eq.52) Cont & Kukanov 佇列消耗公式與價格時間優先 (FIFO) 排隊機制</p>
+                    <h2 class="text-xl font-bold text-sky-400">🏛️ 證交所微觀五檔 (LOB) 模擬下單 × 日K技術線 & 自然神經決策中心</h2>
+                    <p class="text-xs text-slate-400 mt-0.5">左側即時看 90日還原日K、MA5/10/20/60 均線、成交量與神經網路買賣訊號，右側直接點五檔佇列或 AI 一鍵下單 (選股同步切換下方圖表且不跳回)</p>
                 </div>
                 <div id="sim-acc-badge" class="bg-slate-950 border border-slate-700 rounded-xl px-4 py-2 text-xs text-slate-200 font-semibold">
                     載入個人 100 萬模擬交割帳戶中...
                 </div>
             </div>
 
-            <div class="grid grid-cols-1 lg:grid-cols-12 gap-5">
-                <div class="lg:col-span-4 bg-slate-950 border border-slate-800 rounded-xl p-4 space-y-2.5">
-                    <div class="flex justify-between items-center border-b border-slate-800 pb-2">
-                        <span id="lob-stock-title" class="font-bold text-emerald-300 text-sm">2330 (台積電) 五檔佇列</span>
-                        <span id="lob-flow-rate" class="text-xs text-slate-400">每秒平均消化: -- 股/s</span>
+            <!-- 上排 12 欄並排：左 6 欄 = 日K+技術線+神經決策 | 中 3 欄 = 五檔委託簿+深度圖 | 右 3 欄 = AI執行顧問+下單 -->
+            <div class="grid grid-cols-1 xl:grid-cols-12 gap-4">
+                <div class="xl:col-span-6 bg-slate-950 border border-slate-800 rounded-xl p-4 flex flex-col justify-between space-y-2.5">
+                    <div class="flex flex-wrap justify-between items-center gap-2 border-b border-slate-800 pb-2">
+                        <div>
+                            <h3 id="kline-title" class="text-sm font-extrabold text-emerald-300">🕯️ 標的日 K 線・技術均線・AI 神經決策走勢</h3>
+                            <div id="kline-tech-summary" class="text-[11px] font-mono text-slate-300 mt-0.5">讀取技術指標與神經理性判斷中...</div>
+                        </div>
+                        <span id="kline-nn-verdict" class="bg-slate-900 border border-slate-700 text-amber-300 text-xs font-bold px-2.5 py-1 rounded-lg">--</span>
                     </div>
-                    <div id="lob-micro-bar" class="grid grid-cols-3 gap-1.5 text-[11px] bg-slate-900/90 border border-slate-800 rounded-lg p-2 font-mono">
-                        <div>微觀公允價<br><b id="lob-micro-p" class="text-amber-300">--</b></div>
-                        <div>價差 Spread<br><b id="lob-spread" class="text-sky-300">--</b></div>
-                        <div>買賣失衡 OBI<br><b id="lob-obi" class="text-emerald-400">--</b></div>
+                    <div id="lob-kline-ai-chart" style="width: 100%; height: 425px;"></div>
+                </div>
+
+                <div class="xl:col-span-3 bg-slate-950 border border-slate-800 rounded-xl p-3.5 space-y-2">
+                    <div class="flex justify-between items-center border-b border-slate-800 pb-1.5">
+                        <span id="lob-stock-title" class="font-bold text-emerald-300 text-xs">五檔委託佇列</span>
+                        <span id="lob-flow-rate" class="text-[11px] text-slate-400">-- 股/s</span>
+                    </div>
+                    <div id="lob-micro-bar" class="grid grid-cols-3 gap-1 text-[10px] bg-slate-900/90 border border-slate-800 rounded-lg p-1.5 font-mono">
+                        <div>公允價<br><b id="lob-micro-p" class="text-amber-300">--</b></div>
+                        <div>價差<br><b id="lob-spread" class="text-sky-300">--</b></div>
+                        <div>失衡 OBI<br><b id="lob-obi" class="text-emerald-400">--</b></div>
                     </div>
                     <table class="w-full text-xs">
-                        <thead class="text-slate-500">
-                            <tr><th class="text-left py-1">檔位</th><th class="text-right">價格 (點擊帶入)</th><th class="text-right">前方排隊股數 (Q_k)</th></tr>
+                        <thead class="text-slate-500 text-[11px]">
+                            <tr><th class="text-left py-0.5">檔位</th><th class="text-right">價格(點選)</th><th class="text-right">排隊股數</th></tr>
                         </thead>
                         <tbody id="lob-asks-tbody" class="divide-y divide-slate-800/60 text-emerald-400"></tbody>
-                        <tbody><tr><td colspan="3" class="py-1.5 text-center bg-slate-900 text-amber-300 font-bold text-xs" id="lob-mid-price">最新成交價: --</td></tr></tbody>
+                        <tbody><tr><td colspan="3" class="py-1 text-center bg-slate-900 text-amber-300 font-bold text-[11px]" id="lob-mid-price">最新基準價: --</td></tr></tbody>
                         <tbody id="lob-bids-tbody" class="divide-y divide-slate-800/60 text-rose-400"></tbody>
                     </table>
                     <div class="pt-1 border-t border-slate-800">
-                        <div class="text-[11px] text-slate-400 mb-1">📊 五檔深度力道對比 & 我的掛單標記</div>
-                        <div id="lob-depth-chart" style="width: 100%; height: 195px;"></div>
+                        <div class="text-[10px] text-slate-400">📊 五檔深度對比 & 我的掛單 ⭐</div>
+                        <div id="lob-depth-chart" style="width: 100%; height: 155px;"></div>
                     </div>
                 </div>
 
-                <div class="lg:col-span-3 bg-slate-950 border border-slate-800 rounded-xl p-4 space-y-3">
-                    <div class="flex justify-between items-center border-b border-slate-800 pb-2">
-                        <h3 class="text-sm font-bold text-amber-300">📝 AI 聯動模擬下單</h3>
-                        <button onclick="syncChartFromLOB()" class="text-[11px] bg-indigo-900/80 hover:bg-indigo-700 text-indigo-200 px-2 py-0.5 rounded font-bold">📈 切換分析圖</button>
+                <div class="xl:col-span-3 bg-slate-950 border border-slate-800 rounded-xl p-3.5 space-y-2.5">
+                    <div class="flex justify-between items-center border-b border-slate-800 pb-1.5">
+                        <h3 class="text-sm font-bold text-amber-300">📝 AI 聯動下單</h3>
+                        <button onclick="syncChartFromLOB()" class="text-[10px] bg-indigo-900/80 hover:bg-indigo-700 text-indigo-200 px-2 py-0.5 rounded font-bold">📈 跳至下方圖譜</button>
                     </div>
-                    <!-- 🧠 神經網路 × 五檔執行建議卡 -->
                     <div id="lob-ai-card" class="bg-slate-900/90 border border-purple-500/50 rounded-lg p-2.5 text-[11px] space-y-1.5">
                         <div class="flex justify-between items-center">
-                            <span class="font-bold text-purple-300">🧠 神經網路微觀執行顧問</span>
+                            <span class="font-bold text-purple-300">🧠 神經網路執行顧問</span>
                             <span id="lob-ai-rank" class="bg-purple-950 text-purple-200 px-1.5 py-0.5 rounded font-mono">--</span>
                         </div>
-                        <div id="lob-ai-metrics" class="text-slate-300 font-mono">讀取 AI 模型分析中...</div>
-                        <div id="lob-ai-advice" class="text-amber-200 leading-relaxed">--</div>
-                        <button id="lob-ai-fill-btn" onclick="applyAISuggestOrder()" class="w-full bg-purple-700 hover:bg-purple-600 text-white font-bold py-1.5 rounded transition text-xs">
+                        <div id="lob-ai-metrics" class="text-slate-300 font-mono text-[10px]">讀取 AI 模型中...</div>
+                        <div id="lob-ai-advice" class="text-amber-200 leading-snug text-[11px]">--</div>
+                        <button id="lob-ai-fill-btn" onclick="applyAISuggestOrder()" class="w-full bg-purple-700 hover:bg-purple-600 text-white font-bold py-1.5 rounded transition text-[11px]">
                             🤖 一鍵帶入 AI 建議委託單
                         </button>
                     </div>
                     <div class="space-y-2 text-xs">
                         <div>
-                            <label class="text-slate-400">股票代號 (查五檔同時切換分析圖)</label>
+                            <label class="text-slate-400 text-[11px]">股票代號 (按 Enter 連動K線與下方圖譜)</label>
                             <div class="flex gap-1 mt-1">
                                 <input id="ord-sid" type="text" value="" onkeydown="if(event.key==='Enter')queryLOBAndSync()" placeholder="輸入代號按Enter" class="w-full bg-slate-900 border border-slate-700 rounded px-2.5 py-1.5 font-bold text-emerald-300">
-                                <button onclick="queryLOBAndSync()" class="bg-slate-800 hover:bg-slate-700 px-2.5 rounded font-bold">查五檔</button>
+                                <button onclick="queryLOBAndSync()" class="bg-slate-800 hover:bg-slate-700 px-2.5 rounded font-bold">查詢</button>
                             </div>
                         </div>
                         <div class="grid grid-cols-2 gap-2">
                             <div>
-                                <label class="text-slate-400">買賣方向</label>
+                                <label class="text-slate-400 text-[11px]">買賣方向</label>
                                 <select id="ord-side" class="w-full mt-1 bg-slate-900 border border-slate-700 rounded px-2 py-1.5 font-bold">
                                     <option value="BUY">買進 (BUY)</option>
                                     <option value="SELL">賣出 (SELL)</option>
                                 </select>
                             </div>
                             <div>
-                                <label class="text-slate-400">委託類型</label>
+                                <label class="text-slate-400 text-[11px]">委託類型</label>
                                 <select id="ord-type" onchange="togglePriceInput()" class="w-full mt-1 bg-slate-900 border border-slate-700 rounded px-2 py-1.5 font-bold">
-                                    <option value="LIMIT">限價排隊單 (FIFO)</option>
-                                    <option value="MARKET">市價穿透單 (含滑價)</option>
+                                    <option value="LIMIT">限價排隊單</option>
+                                    <option value="MARKET">市價穿透單</option>
                                 </select>
                             </div>
                         </div>
                         <div class="grid grid-cols-2 gap-2">
                             <div>
-                                <label class="text-slate-400">委託價格 (NT$)</label>
-                                <input id="ord-price" type="number" step="0.05" class="w-full mt-1 bg-slate-900 border border-slate-700 rounded px-2.5 py-1.5 font-bold text-amber-300">
+                                <label class="text-slate-400 text-[11px]">委託價格</label>
+                                <input id="ord-price" type="number" step="0.05" class="w-full mt-1 bg-slate-900 border border-slate-700 rounded px-2 py-1.5 font-bold text-amber-300">
                             </div>
                             <div>
-                                <label class="text-slate-400">委託股數 (1000股=1張)</label>
-                                <input id="ord-shares" type="number" step="1000" value="1000" class="w-full mt-1 bg-slate-900 border border-slate-700 rounded px-2.5 py-1.5 font-bold">
+                                <label class="text-slate-400 text-[11px]">委託股數</label>
+                                <input id="ord-shares" type="number" step="1000" value="1000" class="w-full mt-1 bg-slate-900 border border-slate-700 rounded px-2 py-1.5 font-bold">
                             </div>
                         </div>
-                        <button onclick="submitSimOrder()" class="w-full bg-sky-600 hover:bg-sky-500 text-white font-bold py-2.5 rounded-lg shadow mt-2 transition">
+                        <button onclick="submitSimOrder()" class="w-full bg-sky-600 hover:bg-sky-500 text-white font-bold py-2 rounded-lg shadow transition text-xs">
                             🚀 送出委託並進入撮合佇列
                         </button>
-                        <div id="ord-msg" class="text-xs text-slate-400 pt-1"></div>
+                        <div id="ord-msg" class="text-[11px] text-slate-400"></div>
                     </div>
                 </div>
+            </div>
 
-                <div class="lg:col-span-5 bg-slate-950 border border-slate-800 rounded-xl p-4 space-y-3 overflow-x-auto">
-                    <h3 class="text-sm font-bold text-sky-300 border-b border-slate-800 pb-2">⏳ 即時委託佇列等待監控 (每秒更新前方排隊消化進度)</h3>
-                    <div class="max-h-56 overflow-y-auto">
+            <!-- 下排 12 欄：即時委託佇列進度 + 我的模擬庫存部位 -->
+            <div class="grid grid-cols-1 lg:grid-cols-12 gap-4 pt-2 border-t border-slate-800">
+                <div class="lg:col-span-7 bg-slate-950 border border-slate-800 rounded-xl p-3.5 overflow-x-auto">
+                    <h3 class="text-xs font-bold text-sky-300 mb-2">⏳ 即時委託佇列等待監控 (點擊列同步切換K線與下方圖表)</h3>
+                    <div class="max-h-44 overflow-y-auto">
                         <table class="w-full text-xs text-left">
                             <thead class="bg-slate-900 text-slate-400 sticky top-0">
-                                <tr><th class="p-1.5">標的/方向</th><th class="p-1.5">委託價/股數</th><th class="p-1.5">佇列排隊消化進度 (Q_k ➔ 0)</th><th class="p-1.5">等待秒數</th><th class="p-1.5">狀態/操作</th></tr>
+                                <tr><th class="p-1.5">標的/方向</th><th class="p-1.5">委託價/股數</th><th class="p-1.5">佇列消化進度</th><th class="p-1.5">等待秒數</th><th class="p-1.5">狀態/操作</th></tr>
                             </thead>
                             <tbody id="sim-orders-tbody" class="divide-y divide-slate-800"></tbody>
                         </table>
                     </div>
-                    <div class="border-t border-slate-800 pt-2">
-                        <h4 class="text-xs font-bold text-emerald-300 mb-1">💼 我的已成交模擬庫存部位</h4>
-                        <div id="sim-pos-list" class="flex flex-wrap gap-2 text-xs"></div>
-                    </div>
+                </div>
+                <div class="lg:col-span-5 bg-slate-950 border border-slate-800 rounded-xl p-3.5 space-y-2">
+                    <h4 class="text-xs font-bold text-emerald-300">💼 我的已成交模擬庫存部位 (點擊同步看K線與賣出)</h4>
+                    <div id="sim-pos-list" class="flex flex-wrap gap-2 text-xs max-h-44 overflow-y-auto"></div>
                 </div>
             </div>
         </div>
-
 
         <!-- 區塊 2.5：🏆 雙軌績效排行榜 (人機對決 100萬實戰榜 + AI 純盲測個股多維績效榜) -->
         <div class="bg-slate-900 border-2 border-amber-500/60 rounded-xl p-5 space-y-5 shadow-2xl">
@@ -2308,6 +2416,77 @@ def web_dashboard(request: Request, code: Optional[str] = None, state: Optional[
         }
 
         const lobDepthChart = echarts.init(document.getElementById('lob-depth-chart'));
+        const lobKlineChart = echarts.init(document.getElementById('lob-kline-ai-chart'));
+
+        async function loadKlineChart(stockId) {
+            if (!stockId) return;
+            const res = await fetch(`/api/stock/kline/${stockId}?days=90`);
+            if (!res.ok) return;
+            const d = await res.json();
+            const bars = d.bars || [];
+            const sm = d.summary || {};
+
+            document.getElementById('kline-title').innerText =
+                `🕯️ ${d.name} (${d.stock_id}) [${d.group_name}] ${sm.is_live ? '🟢 盤中即時K線' : '🌙 收盤日K'}`;
+            const rs = (sm.day_ret_pct || 0) >= 0 ? '+' : '';
+            document.getElementById('kline-tech-summary').innerHTML =
+                `現價 <b class="${sm.day_ret_pct>=0?'text-rose-400':'text-emerald-400'}">${sm.close || '-'} (${rs}${sm.day_ret_pct || 0}%)</b> | ${sm.ma_align || ''} | RSI14: <b>${sm.rsi14 || '-'}</b>` +
+                (sm.has_model ? `<br>🧠 AI看多: <b class="text-purple-300">${sm.ai_signal_pct}%</b> (前${(100-sm.rank_pct).toFixed(1)}%) | 風險: <b class="text-sky-300">${sm.sell_risk_pct}%</b> | ATR停損: <b class="text-amber-300">${sm.atr_stop}</b>` : '<br><span class="text-slate-500">無 V3.7 主模型覆蓋</span>');
+
+            const vEl = document.getElementById('kline-nn-verdict');
+            vEl.innerText = sm.verdict || sm.ma_align || '--';
+            vEl.className = (sm.verdict || '').includes('🟢') ? 'bg-emerald-950 border border-emerald-500 text-emerald-300 text-xs font-bold px-2.5 py-1 rounded-lg'
+                : ((sm.verdict || '').includes('🔴') ? 'bg-rose-950 border border-rose-500 text-rose-300 text-xs font-bold px-2.5 py-1 rounded-lg' : 'bg-slate-900 border border-slate-700 text-amber-300 text-xs font-bold px-2.5 py-1 rounded-lg');
+
+            if (!bars.length) { lobKlineChart.clear(); return; }
+            const dates = bars.map(b => b.date);
+            const ohlc = bars.map(b => [b.open, b.close, b.low, b.high]);
+            const vols = bars.map(b => ({ value: b.volume, itemStyle: { color: b.close >= b.open ? 'rgba(244,63,94,0.7)' : 'rgba(16,185,129,0.7)' } }));
+
+            // 標記 AI 買進 (B) / 出場 (S) 轉折點
+            const markPts = [];
+            for (let i = 1; i < bars.length; i++) {
+                if (bars[i].pos === 1 && bars[i-1].pos === 0) {
+                    markPts.push({ name: 'B', value: 'AI買', coord: [bars[i].date, bars[i].low * 0.985], itemStyle: { color: '#f43f5e' }, symbolSize: 28, label: { fontSize: 9 } });
+                } else if (bars[i].pos === 0 && bars[i-1].pos === 1) {
+                    markPts.push({ name: 'S', value: 'AI賣', coord: [bars[i].date, bars[i].high * 1.015], itemStyle: { color: '#10b981' }, symbolSize: 28, label: { fontSize: 9 } });
+                }
+            }
+            const stopLines = sm.atr_stop ? [{ yAxis: sm.atr_stop, name: 'ATR停損', lineStyle: { color: '#f59e0b', type: 'dashed', width: 1.5 }, label: { formatter: 'ATR停損 ' + sm.atr_stop, color: '#fbbf24', fontSize: 10 } }] : [];
+
+            lobKlineChart.setOption({
+                tooltip: { trigger: 'axis', axisPointer: { type: 'cross' } },
+                axisPointer: { link: [{ xAxisIndex: 'all' }] },
+                legend: { data: ['日K', 'MA5', 'MA10', 'MA20', 'MA60', 'AI看多%', '跌勢風險%'], textStyle: { color: '#cbd5e1', fontSize: 10 }, top: 0 },
+                grid: [
+                    { left: '9%', right: '5%', top: '9%', height: '48%' },
+                    { left: '9%', right: '5%', top: '61%', height: '13%' },
+                    { left: '9%', right: '5%', top: '78%', height: '15%' }
+                ],
+                xAxis: [
+                    { type: 'category', data: dates, boundaryGap: true, axisLabel: { show: false }, axisLine: { lineStyle: { color: '#334155' } } },
+                    { type: 'category', gridIndex: 1, data: dates, boundaryGap: true, axisLabel: { show: false }, axisLine: { lineStyle: { color: '#334155' } } },
+                    { type: 'category', gridIndex: 2, data: dates, boundaryGap: true, axisLabel: { color: '#94a3b8', fontSize: 10 }, axisLine: { lineStyle: { color: '#334155' } } }
+                ],
+                yAxis: [
+                    { scale: true, axisLabel: { color: '#94a3b8', fontSize: 10 }, splitLine: { lineStyle: { color: '#1e293b' } } },
+                    { gridIndex: 1, splitNumber: 2, axisLabel: { color: '#64748b', fontSize: 9, formatter: (v)=> v+'張' }, splitLine: { show: false } },
+                    { gridIndex: 2, min: 0, max: 100, splitNumber: 2, axisLabel: { color: '#c084fc', fontSize: 9, formatter: '{value}%' }, splitLine: { lineStyle: { color: '#1e293b' } } }
+                ],
+                dataZoom: [{ type: 'inside', xAxisIndex: [0, 1, 2], start: 25, end: 100 }],
+                series: [
+                    { name: '日K', type: 'candlestick', data: ohlc, itemStyle: { color: '#f43f5e', color0: '#10b981', borderColor: '#f43f5e', borderColor0: '#10b981' }, markPoint: { data: markPts }, markLine: { symbol: 'none', data: stopLines } },
+                    { name: 'MA5', type: 'line', data: bars.map(b => b.ma5), smooth: true, showSymbol: false, lineStyle: { width: 1.2, color: '#fbbf24' } },
+                    { name: 'MA10', type: 'line', data: bars.map(b => b.ma10), smooth: true, showSymbol: false, lineStyle: { width: 1.2, color: '#38bdf8' } },
+                    { name: 'MA20', type: 'line', data: bars.map(b => b.ma20), smooth: true, showSymbol: false, lineStyle: { width: 1.5, color: '#c084fc' } },
+                    { name: 'MA60', type: 'line', data: bars.map(b => b.ma60), smooth: true, showSymbol: false, lineStyle: { width: 1.2, type: 'dashed', color: '#94a3b8' } },
+                    { name: '成交量', type: 'bar', xAxisIndex: 1, yAxisIndex: 1, data: vols },
+                    { name: 'AI看多%', type: 'line', xAxisIndex: 2, yAxisIndex: 2, data: bars.map(b => b.ai_conv), smooth: true, showSymbol: false, lineStyle: { width: 2, color: '#c084fc' }, markLine: { symbol: 'none', silent: true, data: [{ yAxis: 52, lineStyle: { color: '#64748b', type: 'dotted' } }] } },
+                    { name: '跌勢風險%', type: 'line', xAxisIndex: 2, yAxisIndex: 2, data: bars.map(b => b.nn_sell), smooth: true, showSymbol: false, lineStyle: { width: 1.5, type: 'dashed', color: '#f97316' } }
+                ]
+            }, true);
+        }
+
         let latestLobData = null;
 
         async function queryLOBAndSync() {
@@ -2340,6 +2519,7 @@ def web_dashboard(request: Request, code: Optional[str] = None, state: Optional[
 
         async function loadLOB(stockId, isBgRefresh = false) {
             if (!stockId) return;
+            if (!isBgRefresh) loadKlineChart(stockId);
             const sidInput = document.getElementById('ord-sid');
             // 僅在使用者主動切換標的時更新輸入框；背景定時刷新絕不打斷或跳回輸入框！
             if (!isBgRefresh && document.activeElement !== sidInput) {
@@ -2768,6 +2948,7 @@ def web_dashboard(request: Request, code: Optional[str] = None, state: Optional[
         setInterval(refreshStatus, 1000);
         setInterval(loadSimAccount, 1000);
         setInterval(() => { if (currentTarget) loadLOB(currentTarget, true); }, 10000);
+        setInterval(() => { if (currentTarget) loadKlineChart(currentTarget); }, 30000);
         setInterval(loadIntradayLive, 15000);
         setInterval(load100wPortfolio, 8000);
         setInterval(loadOpportunities, 10000);
