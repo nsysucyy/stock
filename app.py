@@ -1982,6 +1982,15 @@ def web_dashboard(request: Request, code: Optional[str] = None, state: Optional[
         const eqChart = echarts.init(document.getElementById('equity-chart'));
         let currentTarget = null;
         const fmtTWD = (n) => 'NT$ ' + Number(Math.round(n)).toLocaleString('zh-TW');
+        const DARK_TT = {
+            backgroundColor: 'rgba(15, 23, 42, 0.96)',
+            borderColor: '#475569',
+            borderWidth: 1,
+            padding: [10, 12],
+            confine: true,
+            textStyle: { color: '#e2e8f0', fontSize: 11.5 },
+            extraCssText: 'box-shadow: 0 12px 28px rgba(0,0,0,0.7); border-radius: 10px; max-width: 560px; white-space: normal;'
+        };
 
                 async function openQCReport() {
             document.getElementById('qc-report-modal').classList.remove('hidden');
@@ -2010,7 +2019,7 @@ def web_dashboard(request: Request, code: Optional[str] = None, state: Optional[
         function buildDayHoldingsTooltip(dayObj) {
             if (!dayObj) return '';
             const ds = dayObj.daily_pnl_twd >= 0 ? '+' : '';
-            let html = `<div class="text-xs font-mono space-y-1 max-w-md">` +
+            let html = `<div class="text-xs font-mono space-y-1" style="min-width:300px; max-width:520px; white-space:normal; line-height:1.45;">` +
                 `<div class="border-b border-slate-700 pb-1"><b>📅 交易日: ${dayObj.date}</b> (點擊圖表可載入當日完整交割表)</div>` +
                 `<div>💰 當日總資產: <b class="text-emerald-400">${fmtTWD(dayObj.capital_twd)}</b> (基準: ${fmtTWD(dayObj.benchmark_twd)})</div>` +
                 `<div>📊 當日開盤交割損益: <b class="${dayObj.daily_pnl_twd>=0?'text-rose-400':'text-emerald-400'}">${ds}${fmtTWD(dayObj.daily_pnl_twd)} (${ds}${dayObj.daily_ret_pct}%)</b></div>`;
@@ -2144,6 +2153,7 @@ def web_dashboard(request: Request, code: Optional[str] = None, state: Optional[
             // 1. 左圖：純粹乾淨的 100 萬本金總資產成長曲線 (移除柱狀圖)
             port100wChart.setOption({
                 tooltip: {
+                    ...DARK_TT,
                     trigger: 'axis',
                     formatter: (params) => buildDayHoldingsTooltip(portfolioDailySeries[params[0].dataIndex])
                 },
@@ -2160,6 +2170,7 @@ def web_dashboard(request: Request, code: Optional[str] = None, state: Optional[
             // 2. 右圖：獨立的每日開盤交割台幣淨損益柱狀圖
             dailyPnlChart.setOption({
                 tooltip: {
+                    ...DARK_TT,
                     trigger: 'axis',
                     formatter: (params) => buildDayHoldingsTooltip(portfolioDailySeries[params[0].dataIndex])
                 },
@@ -2357,7 +2368,7 @@ def web_dashboard(request: Request, code: Optional[str] = None, state: Optional[
             });
 
             relChart.setOption({
-                tooltip: { trigger: 'item' },
+                tooltip: { ...DARK_TT, trigger: 'item' },
                 series: [{
                     type: 'graph', layout: 'none', roam: true,
                     edgeSymbol: ['none', 'arrow'], edgeSymbolSize: [6, 12],
@@ -2388,6 +2399,7 @@ def web_dashboard(request: Request, code: Optional[str] = None, state: Optional[
             // 3. 繪製單股樣本外回測淨值曲線 (含專業 Tooltip 與 AI 持倉區間)
             eqChart.setOption({
                 tooltip: {
+                    ...DARK_TT,
                     trigger: 'axis',
                     formatter: (params) => {
                         const idx = params[0].dataIndex;
@@ -2455,7 +2467,7 @@ def web_dashboard(request: Request, code: Optional[str] = None, state: Optional[
             const stopLines = sm.atr_stop ? [{ yAxis: sm.atr_stop, name: 'ATR停損', lineStyle: { color: '#f59e0b', type: 'dashed', width: 1.5 }, label: { formatter: 'ATR停損 ' + sm.atr_stop, color: '#fbbf24', fontSize: 10 } }] : [];
 
             lobKlineChart.setOption({
-                tooltip: { trigger: 'axis', axisPointer: { type: 'cross' } },
+                tooltip: { ...DARK_TT, trigger: 'axis', axisPointer: { type: 'cross' } },
                 axisPointer: { link: [{ xAxisIndex: 'all' }] },
                 legend: { data: ['日K', 'MA5', 'MA10', 'MA20', 'MA60', 'AI看多%', '跌勢風險%'], textStyle: { color: '#cbd5e1', fontSize: 10 }, top: 0 },
                 grid: [
@@ -2585,7 +2597,7 @@ def web_dashboard(request: Request, code: Optional[str] = None, state: Optional[
                 ...d.bids.map(b => ({ value: b.shares, itemStyle: { color: myPrices.has(Number(b.price).toFixed(2)) ? '#fbbf24' : '#f43f5e' } })),
             ];
             lobDepthChart.setOption({
-                tooltip: { trigger: 'axis', axisPointer: { type: 'shadow' } },
+                tooltip: { ...DARK_TT, trigger: 'axis', axisPointer: { type: 'shadow' } },
                 grid: { left: '30%', right: '10%', top: '6%', bottom: '10%' },
                 xAxis: { type: 'value', axisLabel: { color: '#64748b', fontSize: 10 }, splitLine: { lineStyle: { color: '#1e293b' } } },
                 yAxis: { type: 'category', inverse: true, data: yLabels, axisLabel: { color: '#cbd5e1', fontSize: 10, fontFamily: 'monospace' } },
@@ -2865,7 +2877,7 @@ def web_dashboard(request: Request, code: Optional[str] = None, state: Optional[
             // 左圖：神經網路演化時間軸 (NN Gain vs 盲測日勝率 vs SellExitNet 波段賣出勝率)
             const tl = d.timeline || [];
             nnTimelineChart.setOption({
-                tooltip: { trigger: 'axis' },
+                tooltip: { ...DARK_TT, trigger: 'axis' },
                 legend: { data: ['驗證期預測力 (Val IC %)', '全市場盲測波段勝率 (%)', 'AI高信心Top25%波段勝率 (%)'], textStyle: { color: '#cbd5e1', fontSize: 10.5 } },
                 grid: { left: '10%', right: '10%', bottom: '12%', top: '18%' },
                 xAxis: { type: 'category', data: tl.map((x, i) => `R${x.cycle_num}-${x.logged_at}`), axisLabel: { color: '#94a3b8', fontSize: 10 } },
@@ -2887,6 +2899,7 @@ def web_dashboard(request: Request, code: Optional[str] = None, state: Optional[
             }));
             nnScatterChart.setOption({
                 tooltip: {
+                    ...DARK_TT,
                     trigger: 'item',
                     formatter: (p) => {
                         if (!p.data || !p.data.meta) return '';
