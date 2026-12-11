@@ -1337,7 +1337,177 @@ def web_dashboard(request: Request, code: Optional[str] = None, state: Optional[
             </div>
         </div>
 
-                <!-- 區塊 0：📡 台股盤中即時戰情室 (09:00開盤決策 + 供應鏈即時共振 + 持倉ATR停損與熔斷監控) -->
+                <!-- 區塊 3：證交所微觀五檔委託簿 (LOB) 模擬下單 & 佇列排隊等待撮合中心 -->
+        <div class="bg-slate-900 border-2 border-sky-500/60 rounded-xl p-5 space-y-5 shadow-xl">
+            <div class="flex flex-wrap justify-between items-center gap-2">
+                <div>
+                    <h2 class="text-xl font-bold text-sky-400">🏛️ 證交所微觀五檔委託簿 (LOB) 模擬下單 & 佇列排隊等待撮合中心</h2>
+                    <p class="text-xs text-slate-400 mt-0.5">嚴格遵循《Mathematical Finance》(Hambly et al., 2023 Eq.52) Cont & Kukanov 佇列消耗公式與價格時間優先 (FIFO) 排隊機制</p>
+                </div>
+                <div id="sim-acc-badge" class="bg-slate-950 border border-slate-700 rounded-xl px-4 py-2 text-xs text-slate-200 font-semibold">
+                    載入個人 100 萬模擬交割帳戶中...
+                </div>
+            </div>
+
+            <div class="grid grid-cols-1 lg:grid-cols-12 gap-5">
+                <div class="lg:col-span-4 bg-slate-950 border border-slate-800 rounded-xl p-4 space-y-2.5">
+                    <div class="flex justify-between items-center border-b border-slate-800 pb-2">
+                        <span id="lob-stock-title" class="font-bold text-emerald-300 text-sm">2330 (台積電) 五檔佇列</span>
+                        <span id="lob-flow-rate" class="text-xs text-slate-400">每秒平均消化: -- 股/s</span>
+                    </div>
+                    <div id="lob-micro-bar" class="grid grid-cols-3 gap-1.5 text-[11px] bg-slate-900/90 border border-slate-800 rounded-lg p-2 font-mono">
+                        <div>微觀公允價<br><b id="lob-micro-p" class="text-amber-300">--</b></div>
+                        <div>價差 Spread<br><b id="lob-spread" class="text-sky-300">--</b></div>
+                        <div>買賣失衡 OBI<br><b id="lob-obi" class="text-emerald-400">--</b></div>
+                    </div>
+                    <table class="w-full text-xs">
+                        <thead class="text-slate-500">
+                            <tr><th class="text-left py-1">檔位</th><th class="text-right">價格 (點擊帶入)</th><th class="text-right">前方排隊股數 (Q_k)</th></tr>
+                        </thead>
+                        <tbody id="lob-asks-tbody" class="divide-y divide-slate-800/60 text-emerald-400"></tbody>
+                        <tbody><tr><td colspan="3" class="py-1.5 text-center bg-slate-900 text-amber-300 font-bold text-xs" id="lob-mid-price">最新成交價: --</td></tr></tbody>
+                        <tbody id="lob-bids-tbody" class="divide-y divide-slate-800/60 text-rose-400"></tbody>
+                    </table>
+                    <div class="pt-1 border-t border-slate-800">
+                        <div class="text-[11px] text-slate-400 mb-1">📊 五檔深度力道對比 & 我的掛單標記</div>
+                        <div id="lob-depth-chart" style="width: 100%; height: 195px;"></div>
+                    </div>
+                </div>
+
+                <div class="lg:col-span-3 bg-slate-950 border border-slate-800 rounded-xl p-4 space-y-3">
+                    <div class="flex justify-between items-center border-b border-slate-800 pb-2">
+                        <h3 class="text-sm font-bold text-amber-300">📝 AI 聯動模擬下單</h3>
+                        <button onclick="syncChartFromLOB()" class="text-[11px] bg-indigo-900/80 hover:bg-indigo-700 text-indigo-200 px-2 py-0.5 rounded font-bold">📈 切換分析圖</button>
+                    </div>
+                    <!-- 🧠 神經網路 × 五檔執行建議卡 -->
+                    <div id="lob-ai-card" class="bg-slate-900/90 border border-purple-500/50 rounded-lg p-2.5 text-[11px] space-y-1.5">
+                        <div class="flex justify-between items-center">
+                            <span class="font-bold text-purple-300">🧠 神經網路微觀執行顧問</span>
+                            <span id="lob-ai-rank" class="bg-purple-950 text-purple-200 px-1.5 py-0.5 rounded font-mono">--</span>
+                        </div>
+                        <div id="lob-ai-metrics" class="text-slate-300 font-mono">讀取 AI 模型分析中...</div>
+                        <div id="lob-ai-advice" class="text-amber-200 leading-relaxed">--</div>
+                        <button id="lob-ai-fill-btn" onclick="applyAISuggestOrder()" class="w-full bg-purple-700 hover:bg-purple-600 text-white font-bold py-1.5 rounded transition text-xs">
+                            🤖 一鍵帶入 AI 建議委託單
+                        </button>
+                    </div>
+                    <div class="space-y-2 text-xs">
+                        <div>
+                            <label class="text-slate-400">股票代號 (查五檔同時切換分析圖)</label>
+                            <div class="flex gap-1 mt-1">
+                                <input id="ord-sid" type="text" value="" onkeydown="if(event.key==='Enter')queryLOBAndSync()" placeholder="輸入代號按Enter" class="w-full bg-slate-900 border border-slate-700 rounded px-2.5 py-1.5 font-bold text-emerald-300">
+                                <button onclick="queryLOBAndSync()" class="bg-slate-800 hover:bg-slate-700 px-2.5 rounded font-bold">查五檔</button>
+                            </div>
+                        </div>
+                        <div class="grid grid-cols-2 gap-2">
+                            <div>
+                                <label class="text-slate-400">買賣方向</label>
+                                <select id="ord-side" class="w-full mt-1 bg-slate-900 border border-slate-700 rounded px-2 py-1.5 font-bold">
+                                    <option value="BUY">買進 (BUY)</option>
+                                    <option value="SELL">賣出 (SELL)</option>
+                                </select>
+                            </div>
+                            <div>
+                                <label class="text-slate-400">委託類型</label>
+                                <select id="ord-type" onchange="togglePriceInput()" class="w-full mt-1 bg-slate-900 border border-slate-700 rounded px-2 py-1.5 font-bold">
+                                    <option value="LIMIT">限價排隊單 (FIFO)</option>
+                                    <option value="MARKET">市價穿透單 (含滑價)</option>
+                                </select>
+                            </div>
+                        </div>
+                        <div class="grid grid-cols-2 gap-2">
+                            <div>
+                                <label class="text-slate-400">委託價格 (NT$)</label>
+                                <input id="ord-price" type="number" step="0.05" class="w-full mt-1 bg-slate-900 border border-slate-700 rounded px-2.5 py-1.5 font-bold text-amber-300">
+                            </div>
+                            <div>
+                                <label class="text-slate-400">委託股數 (1000股=1張)</label>
+                                <input id="ord-shares" type="number" step="1000" value="1000" class="w-full mt-1 bg-slate-900 border border-slate-700 rounded px-2.5 py-1.5 font-bold">
+                            </div>
+                        </div>
+                        <button onclick="submitSimOrder()" class="w-full bg-sky-600 hover:bg-sky-500 text-white font-bold py-2.5 rounded-lg shadow mt-2 transition">
+                            🚀 送出委託並進入撮合佇列
+                        </button>
+                        <div id="ord-msg" class="text-xs text-slate-400 pt-1"></div>
+                    </div>
+                </div>
+
+                <div class="lg:col-span-5 bg-slate-950 border border-slate-800 rounded-xl p-4 space-y-3 overflow-x-auto">
+                    <h3 class="text-sm font-bold text-sky-300 border-b border-slate-800 pb-2">⏳ 即時委託佇列等待監控 (每秒更新前方排隊消化進度)</h3>
+                    <div class="max-h-56 overflow-y-auto">
+                        <table class="w-full text-xs text-left">
+                            <thead class="bg-slate-900 text-slate-400 sticky top-0">
+                                <tr><th class="p-1.5">標的/方向</th><th class="p-1.5">委託價/股數</th><th class="p-1.5">佇列排隊消化進度 (Q_k ➔ 0)</th><th class="p-1.5">等待秒數</th><th class="p-1.5">狀態/操作</th></tr>
+                            </thead>
+                            <tbody id="sim-orders-tbody" class="divide-y divide-slate-800"></tbody>
+                        </table>
+                    </div>
+                    <div class="border-t border-slate-800 pt-2">
+                        <h4 class="text-xs font-bold text-emerald-300 mb-1">💼 我的已成交模擬庫存部位</h4>
+                        <div id="sim-pos-list" class="flex flex-wrap gap-2 text-xs"></div>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+
+        <!-- 區塊 2.5：🏆 雙軌績效排行榜 (人機對決 100萬實戰榜 + AI 純盲測個股多維績效榜) -->
+        <div class="bg-slate-900 border-2 border-amber-500/60 rounded-xl p-5 space-y-5 shadow-2xl">
+            <div class="flex flex-wrap justify-between items-center gap-3 border-b border-slate-800 pb-3">
+                <div>
+                    <h2 class="text-xl font-extrabold text-amber-400">🏆 量化實戰績效排行榜 (Performance Leaderboard)</h2>
+                    <p class="text-xs text-slate-400 mt-0.5">即時對決：人機 100 萬實戰報酬排名 vs 全市場上市股 100% 零結果論純盲測績效英雄榜</p>
+                </div>
+                <div class="flex flex-wrap gap-1.5 text-xs">
+                    <button id="lb-tab-return" onclick="switchStockRank('by_return')" class="bg-amber-600 text-white px-3 py-1.5 rounded-lg font-bold">🔥 盲測報酬率 Top15</button>
+                    <button id="lb-tab-sharpe" onclick="switchStockRank('by_sharpe')" class="bg-slate-800 hover:bg-slate-700 text-slate-300 px-3 py-1.5 rounded-lg font-bold">⭐ 盲測夏普值 Top15</button>
+                    <button id="lb-tab-alpha" onclick="switchStockRank('by_alpha')" class="bg-slate-800 hover:bg-slate-700 text-slate-300 px-3 py-1.5 rounded-lg font-bold">💎 超額 Alpha Top15</button>
+                    <button id="lb-tab-val" onclick="switchStockRank('by_val_sharpe')" class="bg-slate-800 hover:bg-slate-700 text-slate-300 px-3 py-1.5 rounded-lg font-bold">🛡️ 驗證期優選 Top15</button>
+                </div>
+            </div>
+
+            <div class="grid grid-cols-1 lg:grid-cols-12 gap-5">
+                <!-- 左側 5 欄：👑 人機對決 100萬本金實戰績效榜 -->
+                <div class="lg:col-span-5 bg-slate-950 border border-slate-800 rounded-xl p-4 overflow-x-auto">
+                    <h3 class="text-sm font-bold text-emerald-300 mb-2.5">👑 人機對決：100 萬本金實戰總資產排行榜</h3>
+                    <table class="w-full text-xs text-left">
+                        <thead class="bg-slate-900 text-slate-400 border-b border-slate-800">
+                            <tr>
+                                <th class="p-2">名次</th>
+                                <th class="p-2">參賽者 (AI / 大盤 / 用戶)</th>
+                                <th class="p-2 text-right">當前總權益 (NT$)</th>
+                                <th class="p-2 text-right">累計報酬 / 損益</th>
+                            </tr>
+                        </thead>
+                        <tbody id="lb-human-ai-tbody" class="divide-y divide-slate-800/80"></tbody>
+                    </table>
+                </div>
+
+                <!-- 右側 7 欄：🔥 AI 個股 100% 純盲測績效英雄榜 -->
+                <div class="lg:col-span-7 bg-slate-950 border border-slate-800 rounded-xl p-4 overflow-x-auto">
+                    <h3 id="lb-stock-title" class="text-sm font-bold text-amber-300 mb-2.5">🔥 全市場 AI 純盲測淨報酬率 Top 15 英雄榜 (點擊列切換圖表與五檔下單)</h3>
+                    <div class="max-h-72 overflow-y-auto">
+                        <table class="w-full text-xs text-left">
+                            <thead class="bg-slate-900 text-slate-400 sticky top-0 border-b border-slate-800">
+                                <tr>
+                                    <th class="p-2">名次</th>
+                                    <th class="p-2">股票 (產業)</th>
+                                    <th class="p-2">三階主幹鏈路</th>
+                                    <th class="p-2 text-right">驗證SR ➔ 盲測SR</th>
+                                    <th class="p-2 text-right">盲測淨報酬 (Alpha)</th>
+                                    <th class="p-2 text-right">最大回撤 / 勝率</th>
+                                </tr>
+                            </thead>
+                            <tbody id="lb-stocks-tbody" class="divide-y divide-slate-800/80"></tbody>
+                        </table>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        
+
+        <!-- 區塊 0：📡 台股盤中即時戰情室 (09:00開盤決策 + 供應鏈即時共振 + 持倉ATR停損與熔斷監控) -->
         <div class="bg-slate-900 border-2 border-cyan-500/70 rounded-xl p-5 space-y-5 shadow-2xl">
             <div class="flex flex-wrap justify-between items-center gap-3 border-b border-slate-800 pb-3">
                 <div>
@@ -1532,61 +1702,6 @@ def web_dashboard(request: Request, code: Optional[str] = None, state: Optional[
         </div>
 
         
-        <!-- 區塊 2.5：🏆 雙軌績效排行榜 (人機對決 100萬實戰榜 + AI 純盲測個股多維績效榜) -->
-        <div class="bg-slate-900 border-2 border-amber-500/60 rounded-xl p-5 space-y-5 shadow-2xl">
-            <div class="flex flex-wrap justify-between items-center gap-3 border-b border-slate-800 pb-3">
-                <div>
-                    <h2 class="text-xl font-extrabold text-amber-400">🏆 量化實戰績效排行榜 (Performance Leaderboard)</h2>
-                    <p class="text-xs text-slate-400 mt-0.5">即時對決：人機 100 萬實戰報酬排名 vs 全市場上市股 100% 零結果論純盲測績效英雄榜</p>
-                </div>
-                <div class="flex flex-wrap gap-1.5 text-xs">
-                    <button id="lb-tab-return" onclick="switchStockRank('by_return')" class="bg-amber-600 text-white px-3 py-1.5 rounded-lg font-bold">🔥 盲測報酬率 Top15</button>
-                    <button id="lb-tab-sharpe" onclick="switchStockRank('by_sharpe')" class="bg-slate-800 hover:bg-slate-700 text-slate-300 px-3 py-1.5 rounded-lg font-bold">⭐ 盲測夏普值 Top15</button>
-                    <button id="lb-tab-alpha" onclick="switchStockRank('by_alpha')" class="bg-slate-800 hover:bg-slate-700 text-slate-300 px-3 py-1.5 rounded-lg font-bold">💎 超額 Alpha Top15</button>
-                    <button id="lb-tab-val" onclick="switchStockRank('by_val_sharpe')" class="bg-slate-800 hover:bg-slate-700 text-slate-300 px-3 py-1.5 rounded-lg font-bold">🛡️ 驗證期優選 Top15</button>
-                </div>
-            </div>
-
-            <div class="grid grid-cols-1 lg:grid-cols-12 gap-5">
-                <!-- 左側 5 欄：👑 人機對決 100萬本金實戰績效榜 -->
-                <div class="lg:col-span-5 bg-slate-950 border border-slate-800 rounded-xl p-4 overflow-x-auto">
-                    <h3 class="text-sm font-bold text-emerald-300 mb-2.5">👑 人機對決：100 萬本金實戰總資產排行榜</h3>
-                    <table class="w-full text-xs text-left">
-                        <thead class="bg-slate-900 text-slate-400 border-b border-slate-800">
-                            <tr>
-                                <th class="p-2">名次</th>
-                                <th class="p-2">參賽者 (AI / 大盤 / 用戶)</th>
-                                <th class="p-2 text-right">當前總權益 (NT$)</th>
-                                <th class="p-2 text-right">累計報酬 / 損益</th>
-                            </tr>
-                        </thead>
-                        <tbody id="lb-human-ai-tbody" class="divide-y divide-slate-800/80"></tbody>
-                    </table>
-                </div>
-
-                <!-- 右側 7 欄：🔥 AI 個股 100% 純盲測績效英雄榜 -->
-                <div class="lg:col-span-7 bg-slate-950 border border-slate-800 rounded-xl p-4 overflow-x-auto">
-                    <h3 id="lb-stock-title" class="text-sm font-bold text-amber-300 mb-2.5">🔥 全市場 AI 純盲測淨報酬率 Top 15 英雄榜 (點擊列切換圖表與五檔下單)</h3>
-                    <div class="max-h-72 overflow-y-auto">
-                        <table class="w-full text-xs text-left">
-                            <thead class="bg-slate-900 text-slate-400 sticky top-0 border-b border-slate-800">
-                                <tr>
-                                    <th class="p-2">名次</th>
-                                    <th class="p-2">股票 (產業)</th>
-                                    <th class="p-2">三階主幹鏈路</th>
-                                    <th class="p-2 text-right">驗證SR ➔ 盲測SR</th>
-                                    <th class="p-2 text-right">盲測淨報酬 (Alpha)</th>
-                                    <th class="p-2 text-right">最大回撤 / 勝率</th>
-                                </tr>
-                            </thead>
-                            <tbody id="lb-stocks-tbody" class="divide-y divide-slate-800/80"></tbody>
-                        </table>
-                    </div>
-                </div>
-            </div>
-        </div>
-
-        
         <!-- 區塊 2.6：🧠 神經網路學習進步幅度 vs 實戰盲測勝率關係圖 -->
         <div class="bg-slate-900 border-2 border-purple-500/60 rounded-xl p-5 space-y-4 shadow-2xl">
             <div class="flex flex-wrap justify-between items-center gap-2 border-b border-slate-800 pb-3">
@@ -1722,119 +1837,6 @@ def web_dashboard(request: Request, code: Optional[str] = None, state: Optional[
                 </div>
 
                 <div id="equity-chart" style="width: 100%; height: 320px;"></div>
-            </div>
-        </div>
-
-        <!-- 區塊 3：證交所微觀五檔委託簿 (LOB) 模擬下單 & 佇列排隊等待撮合中心 -->
-        <div class="bg-slate-900 border-2 border-sky-500/60 rounded-xl p-5 space-y-5 shadow-xl">
-            <div class="flex flex-wrap justify-between items-center gap-2">
-                <div>
-                    <h2 class="text-xl font-bold text-sky-400">🏛️ 證交所微觀五檔委託簿 (LOB) 模擬下單 & 佇列排隊等待撮合中心</h2>
-                    <p class="text-xs text-slate-400 mt-0.5">嚴格遵循《Mathematical Finance》(Hambly et al., 2023 Eq.52) Cont & Kukanov 佇列消耗公式與價格時間優先 (FIFO) 排隊機制</p>
-                </div>
-                <div id="sim-acc-badge" class="bg-slate-950 border border-slate-700 rounded-xl px-4 py-2 text-xs text-slate-200 font-semibold">
-                    載入個人 100 萬模擬交割帳戶中...
-                </div>
-            </div>
-
-            <div class="grid grid-cols-1 lg:grid-cols-12 gap-5">
-                <div class="lg:col-span-4 bg-slate-950 border border-slate-800 rounded-xl p-4 space-y-2.5">
-                    <div class="flex justify-between items-center border-b border-slate-800 pb-2">
-                        <span id="lob-stock-title" class="font-bold text-emerald-300 text-sm">2330 (台積電) 五檔佇列</span>
-                        <span id="lob-flow-rate" class="text-xs text-slate-400">每秒平均消化: -- 股/s</span>
-                    </div>
-                    <div id="lob-micro-bar" class="grid grid-cols-3 gap-1.5 text-[11px] bg-slate-900/90 border border-slate-800 rounded-lg p-2 font-mono">
-                        <div>微觀公允價<br><b id="lob-micro-p" class="text-amber-300">--</b></div>
-                        <div>價差 Spread<br><b id="lob-spread" class="text-sky-300">--</b></div>
-                        <div>買賣失衡 OBI<br><b id="lob-obi" class="text-emerald-400">--</b></div>
-                    </div>
-                    <table class="w-full text-xs">
-                        <thead class="text-slate-500">
-                            <tr><th class="text-left py-1">檔位</th><th class="text-right">價格 (點擊帶入)</th><th class="text-right">前方排隊股數 (Q_k)</th></tr>
-                        </thead>
-                        <tbody id="lob-asks-tbody" class="divide-y divide-slate-800/60 text-emerald-400"></tbody>
-                        <tbody><tr><td colspan="3" class="py-1.5 text-center bg-slate-900 text-amber-300 font-bold text-xs" id="lob-mid-price">最新成交價: --</td></tr></tbody>
-                        <tbody id="lob-bids-tbody" class="divide-y divide-slate-800/60 text-rose-400"></tbody>
-                    </table>
-                    <div class="pt-1 border-t border-slate-800">
-                        <div class="text-[11px] text-slate-400 mb-1">📊 五檔深度力道對比 & 我的掛單標記</div>
-                        <div id="lob-depth-chart" style="width: 100%; height: 195px;"></div>
-                    </div>
-                </div>
-
-                <div class="lg:col-span-3 bg-slate-950 border border-slate-800 rounded-xl p-4 space-y-3">
-                    <div class="flex justify-between items-center border-b border-slate-800 pb-2">
-                        <h3 class="text-sm font-bold text-amber-300">📝 AI 聯動模擬下單</h3>
-                        <button onclick="syncChartFromLOB()" class="text-[11px] bg-indigo-900/80 hover:bg-indigo-700 text-indigo-200 px-2 py-0.5 rounded font-bold">📈 切換分析圖</button>
-                    </div>
-                    <!-- 🧠 神經網路 × 五檔執行建議卡 -->
-                    <div id="lob-ai-card" class="bg-slate-900/90 border border-purple-500/50 rounded-lg p-2.5 text-[11px] space-y-1.5">
-                        <div class="flex justify-between items-center">
-                            <span class="font-bold text-purple-300">🧠 神經網路微觀執行顧問</span>
-                            <span id="lob-ai-rank" class="bg-purple-950 text-purple-200 px-1.5 py-0.5 rounded font-mono">--</span>
-                        </div>
-                        <div id="lob-ai-metrics" class="text-slate-300 font-mono">讀取 AI 模型分析中...</div>
-                        <div id="lob-ai-advice" class="text-amber-200 leading-relaxed">--</div>
-                        <button id="lob-ai-fill-btn" onclick="applyAISuggestOrder()" class="w-full bg-purple-700 hover:bg-purple-600 text-white font-bold py-1.5 rounded transition text-xs">
-                            🤖 一鍵帶入 AI 建議委託單
-                        </button>
-                    </div>
-                    <div class="space-y-2 text-xs">
-                        <div>
-                            <label class="text-slate-400">股票代號 (查五檔同時切換分析圖)</label>
-                            <div class="flex gap-1 mt-1">
-                                <input id="ord-sid" type="text" value="" onkeydown="if(event.key==='Enter')queryLOBAndSync()" placeholder="輸入代號按Enter" class="w-full bg-slate-900 border border-slate-700 rounded px-2.5 py-1.5 font-bold text-emerald-300">
-                                <button onclick="queryLOBAndSync()" class="bg-slate-800 hover:bg-slate-700 px-2.5 rounded font-bold">查五檔</button>
-                            </div>
-                        </div>
-                        <div class="grid grid-cols-2 gap-2">
-                            <div>
-                                <label class="text-slate-400">買賣方向</label>
-                                <select id="ord-side" class="w-full mt-1 bg-slate-900 border border-slate-700 rounded px-2 py-1.5 font-bold">
-                                    <option value="BUY">買進 (BUY)</option>
-                                    <option value="SELL">賣出 (SELL)</option>
-                                </select>
-                            </div>
-                            <div>
-                                <label class="text-slate-400">委託類型</label>
-                                <select id="ord-type" onchange="togglePriceInput()" class="w-full mt-1 bg-slate-900 border border-slate-700 rounded px-2 py-1.5 font-bold">
-                                    <option value="LIMIT">限價排隊單 (FIFO)</option>
-                                    <option value="MARKET">市價穿透單 (含滑價)</option>
-                                </select>
-                            </div>
-                        </div>
-                        <div class="grid grid-cols-2 gap-2">
-                            <div>
-                                <label class="text-slate-400">委託價格 (NT$)</label>
-                                <input id="ord-price" type="number" step="0.05" class="w-full mt-1 bg-slate-900 border border-slate-700 rounded px-2.5 py-1.5 font-bold text-amber-300">
-                            </div>
-                            <div>
-                                <label class="text-slate-400">委託股數 (1000股=1張)</label>
-                                <input id="ord-shares" type="number" step="1000" value="1000" class="w-full mt-1 bg-slate-900 border border-slate-700 rounded px-2.5 py-1.5 font-bold">
-                            </div>
-                        </div>
-                        <button onclick="submitSimOrder()" class="w-full bg-sky-600 hover:bg-sky-500 text-white font-bold py-2.5 rounded-lg shadow mt-2 transition">
-                            🚀 送出委託並進入撮合佇列
-                        </button>
-                        <div id="ord-msg" class="text-xs text-slate-400 pt-1"></div>
-                    </div>
-                </div>
-
-                <div class="lg:col-span-5 bg-slate-950 border border-slate-800 rounded-xl p-4 space-y-3 overflow-x-auto">
-                    <h3 class="text-sm font-bold text-sky-300 border-b border-slate-800 pb-2">⏳ 即時委託佇列等待監控 (每秒更新前方排隊消化進度)</h3>
-                    <div class="max-h-56 overflow-y-auto">
-                        <table class="w-full text-xs text-left">
-                            <thead class="bg-slate-900 text-slate-400 sticky top-0">
-                                <tr><th class="p-1.5">標的/方向</th><th class="p-1.5">委託價/股數</th><th class="p-1.5">佇列排隊消化進度 (Q_k ➔ 0)</th><th class="p-1.5">等待秒數</th><th class="p-1.5">狀態/操作</th></tr>
-                            </thead>
-                            <tbody id="sim-orders-tbody" class="divide-y divide-slate-800"></tbody>
-                        </table>
-                    </div>
-                    <div class="border-t border-slate-800 pt-2">
-                        <h4 class="text-xs font-bold text-emerald-300 mb-1">💼 我的已成交模擬庫存部位</h4>
-                        <div id="sim-pos-list" class="flex flex-wrap gap-2 text-xs"></div>
-                    </div>
-                </div>
             </div>
         </div>
 
