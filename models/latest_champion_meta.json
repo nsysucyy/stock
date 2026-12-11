@@ -1,0 +1,69 @@
+{
+  "version": "V3.7",
+  "cycle_num": 8,
+  "saved_at": "2026-12-11 11:15:34",
+  "pt_file": "champion_R8_20261211_111534.pt",
+  "cfg": {
+    "arch_mode": "wide_with_up",
+    "dropout": 0.2,
+    "hidden_dim": 16,
+    "hub_w": 0.2,
+    "lr": 0.0005,
+    "mask_short": true,
+    "train_lookback": null,
+    "weight_decay": 0.6
+  },
+  "feat_cols": [
+    "f_ret_5d",
+    "f_ret_20d",
+    "f_ret_60d",
+    "f_mom_vol_adj",
+    "f_dist_high_60d",
+    "f_ma20_60_trend",
+    "f_vol_surge",
+    "f_atr_14_pct"
+  ],
+  "seq_len": 10,
+  "hold_horizon": 10,
+  "mean_val_ic_pct": 4.137,
+  "portfolio_100w": {
+    "net_return_pct": -11.11,
+    "sharpe": -0.71,
+    "mdd_pct": 19.49,
+    "wave_win_rate_pct": 38.8
+  },
+  "ablation": [
+    {
+      "key": "pure_mom20",
+      "name": "(1) 純 20日動能基準 (無NN・無上游)",
+      "oos_ic_pct": 2.32,
+      "icir": 2.07,
+      "port_ret_pct": 31.09,
+      "port_sr": 0.9
+    },
+    {
+      "key": "wide_no_up",
+      "name": "(2) Wide-Only (僅個股8維・無上游)",
+      "oos_ic_pct": 0.54,
+      "icir": 0.62,
+      "port_ret_pct": 16.25,
+      "port_sr": 0.59
+    },
+    {
+      "key": "wide_with_up",
+      "name": "(3) Wide-Only (含經濟產業龍頭)",
+      "oos_ic_pct": -4.51,
+      "icir": -3.71,
+      "port_ret_pct": -18.03,
+      "port_sr": -0.35
+    },
+    {
+      "key": "full_gnn",
+      "name": "(4) 冠軍優化模型 (wide_with_up, LB=All, WD=0.6)",
+      "oos_ic_pct": -3.37,
+      "icir": -2.93,
+      "port_ret_pct": -6.78,
+      "port_sr": -0.04
+    }
+  ]
+}

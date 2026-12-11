@@ -1,0 +1,17 @@
+.env
+.ssh_deploy/
+*.key
+*.pem
+stock.db
+stock.db-*
+*.sqlite*
+venv/
+__pycache__/
+*.pyc
+system.log*
+archive/
+*.bak*
+upgrade_*.py
+fix_*.py
+setup_*.py
+patch_*.py
