@@ -2459,7 +2459,7 @@ def fetch_twse_rt_batch(sids: List[str]) -> Dict[str, dict]:
             rt_sess.get("https://mis.twse.com.tw/stock/index.jsp", timeout=5)
             fetch_twse_rt_batch._twse_sess = rt_sess
 
-        for ch in [sids[i : i + 50] for i in range(0, min(len(sids), 100), 50)]:
+        for ch in [sids[i : i + 25] for i in range(0, min(len(sids), 75), 25)]:
             if not ch:
                 continue
             ex_ch = "|".join(f"tse_{s}.tw" for s in ch)
@@ -2500,7 +2500,7 @@ def fetch_twse_rt_batch(sids: List[str]) -> Dict[str, dict]:
                     if len(b_prices) >= 3 and len(a_prices) >= 3:
                         with LIVE_LOCK:
                             LIVE_LOB_CACHE[s] = out[s]
-            time.sleep(1.3)
+            time.sleep(1.8)
     except Exception as e:
         fetch_twse_rt_batch._twse_sess = None
         logger.warning(f"[盤中TWSE改切Yahoo並發] {e}")

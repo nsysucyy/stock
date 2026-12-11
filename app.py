@@ -469,11 +469,13 @@ LOB_LIVE_SYNC_TS = {}
 
 def lob_queue_matching_daemon():
     """
-    V3.8 嚴格價格優先 + 真實盤中價連動 + 逆向選擇撮合引擎：
-    - 市價基準優先對齊盤中即時報價 (LIVE_STATE)，盤後則於收盤價附近進行微觀隨機漫步
-    - 嚴格價格優先：LIMIT 買單若市價 > 委託價 (買價變高買不到)，或賣單若市價 < 委託價，成交消耗強制歸 0 絕不成交！
+    V3.9 買賣雙向嚴格價格優先 + 排隊熱點單「每 5 秒」真實盤中查價引擎：
+    - 只要有 QUEUED/PARTIAL 掛單，盤中每 5 秒集中 1 次請求同步最新真實價格 (安全不撞 TWSE 限流)
+    - BUY 限價 < sim_bid1 (買價偏低/漲上去) -> 0 成交，顯示買不到
+    - SELL 限價 > sim_ask1 (賣太高沒人買) -> 0 成交，顯示掛賣太高沒人買
     """
     rng = np.random.default_rng()
+    last_hot_poll = 0.0
     while True:
         try:
             conn = get_db_conn()
@@ -482,8 +484,29 @@ def lob_queue_matching_daemon():
                 "SELECT * FROM sim_orders WHERE status IN ('QUEUED', 'PARTIAL')"
             ).fetchall()
 
+            tw_now = get_tw_now()
+            is_rt = (tw_now.weekday() < 5) and (900 <= (tw_now.hour * 100 + tw_now.minute) <= 1335)
+
+            # 熱點 5 秒極速查價：僅針對目前正在排隊的 1~10 檔股票，每 5 秒向證交所抓 1 次最新真實價
+            hot_sids = list(dict.fromkeys([r["stock_id"] for r in active_orders]))[:10]
+            if is_rt and hot_sids and (time.time() - last_hot_poll >= 5.0):
+                last_hot_poll = time.time()
+                try:
+                    rt_hot = qe.fetch_twse_rt_batch(hot_sids)
+                    if rt_hot:
+                        now_ts = time.time()
+                        with LIVE_LOCK:
+                            for hs, hq in rt_hot.items():
+                                if hs in LIVE_STATE["quotes"]:
+                                    LIVE_STATE["quotes"][hs]["price"] = hq["price"]
+                                    LIVE_STATE["quotes"][hs]["open"] = hq["open"]
+                                    LIVE_STATE["quotes"][hs]["high"] = hq["high"]
+                                    LIVE_STATE["quotes"][hs]["low"] = hq["low"]
+                                LIVE_STATE["last_fetch_ts"] = now_ts
+                except Exception:
+                    pass
+
             with LIVE_LOCK:
-                is_rt = bool(LIVE_STATE.get("is_intraday", False))
                 live_quotes = dict(LIVE_STATE.get("quotes", {}))
                 live_ts = float(LIVE_STATE.get("last_fetch_ts", 0.0))
 
@@ -511,7 +534,8 @@ def lob_queue_matching_daemon():
                         LOB_SIM_MID[sid] = max(tick, round(LOB_SIM_MID[sid] * (1.0 + step_r), 2))
                     updated_mids.add(sid)
 
-                sim_mid = LOB_SIM_MID[sid]
+                sim_bid1 = LOB_SIM_MID[sid]
+                sim_ask1 = round(sim_bid1 + get_twse_tick_size(sim_bid1), 2)
                 elapsed = int(o["elapsed_sec"]) + 1
                 rem_q = int(o["rem_queue_shares"])
                 base_rate = float(o["outflow_rate_per_sec"])
@@ -523,20 +547,21 @@ def lob_queue_matching_daemon():
                     delta_outflow = int(rng.poisson(max(100.0, eff_rate)))
                     can_fill = True
                 else:
-                    # dist_ticks > 0 代表市場價格對本限價單不利 (買單時市價漲高；賣單時市價跌低)
-                    dist_ticks = ((sim_mid - ord_p) / tick) if o["side"] == "BUY" else ((ord_p - sim_mid) / tick)
+                    # 買單對標 sim_bid1，賣單對標 sim_ask1：偏離 > 0.25 檔代表買太低或賣太高 -> 嚴格 0 成交！
+                    if o["side"] == "BUY":
+                        dist_ticks = (sim_bid1 - ord_p) / tick
+                    else:
+                        dist_ticks = (ord_p - sim_ask1) / tick
+
                     if dist_ticks > 0.25:
-                        # 嚴格證交所價格優先：市價已偏離你的限價，排隊消耗強制歸 0，絕對無法成交！
                         can_fill = False
                         eff_rate = 0.0
                         delta_outflow = 0
                     elif dist_ticks <= -0.25:
-                        # 逆向選擇穿價：市價已跌破買價 (或漲過賣價)，對手單大量敲擊迅速成交
                         can_fill = True
                         eff_rate = base_rate * (2.2 + min(4.0, abs(dist_ticks)))
                         delta_outflow = int(rng.poisson(max(100.0, eff_rate)))
                     else:
-                        # 剛好在買一/賣一價位上正常依 FIFO 佇列排隊消耗
                         can_fill = True
                         eff_rate = base_rate
                         delta_outflow = int(rng.poisson(max(20.0, eff_rate)))
@@ -545,11 +570,14 @@ def lob_queue_matching_daemon():
                     new_rem_q = max(0, rem_q - delta_outflow)
                     if not can_fill:
                         est_sec = 999
-                        dir_txt = "漲高" if o["side"] == "BUY" else "跌低"
-                        state_hint = f"⏸️ 市價 {sim_mid} 已{dir_txt} ({dist_ticks:+.1f}檔)，無法成交 (等回價或撤單)"
+                        if o["side"] == "BUY":
+                            state_hint = f"⏸️ 市價漲至 {sim_bid1} (高於買價 +{dist_ticks:.1f}檔)，無法成交"
+                        else:
+                            state_hint = f"⏸️ 掛賣太高 (市價 {sim_ask1} 低於賣價 +{dist_ticks:.1f}檔)，沒人買"
                     else:
                         est_sec = max(1, int((new_rem_q + unfilled) / max(20.0, eff_rate)))
-                        state_hint = f"市價 {sim_mid} 排隊中，前方剩 {new_rem_q:,} 股"
+                        ref_disp = sim_bid1 if o["side"] == "BUY" else sim_ask1
+                        state_hint = f"盤口 {ref_disp} 排隊中，前方剩 {new_rem_q:,} 股"
                     conn.execute(
                         "UPDATE sim_orders SET rem_queue_shares=?, elapsed_sec=?, est_rem_sec=?, note=? WHERE order_id=?",
                         (new_rem_q, elapsed, est_sec, state_hint, o["order_id"]),
@@ -563,13 +591,12 @@ def lob_queue_matching_daemon():
                     new_status = "FILLED" if new_unfilled <= 0 else "PARTIAL"
                     est_sec = 0 if new_status == "FILLED" else max(1, int(new_unfilled / max(50.0, eff_rate)))
                     adv_tag = " [含逆向選擇穿價成交]" if (o["order_type"] == "LIMIT" and dist_ticks <= -0.25) else ""
-                    note_str = f"排隊 {elapsed} 秒後完全成交 (市價 {sim_mid}){adv_tag}" if new_status == "FILLED" else f"部分成交 ({new_filled:,}/{o['order_shares']:,} 股)"
+                    note_str = f"排隊 {elapsed} 秒後完全成交 (@ {ord_p}){adv_tag}" if new_status == "FILLED" else f"部分成交 ({new_filled:,}/{o['order_shares']:,} 股)"
 
-                    fill_exec_p = sim_mid if o["order_type"] == "MARKET" else ord_p
-                    settle_filled_order(conn, o, fill_now, fill_exec_p)
+                    settle_filled_order(conn, o, fill_now, ord_p)
                     conn.execute(
-                        "UPDATE sim_orders SET rem_queue_shares=?, filled_shares=?, avg_fill_price=?, elapsed_sec=?, est_rem_sec=?, status=?, note=? WHERE order_id=?",
-                        (new_rem_q, new_filled, round(fill_exec_p, 2), elapsed, est_sec, new_status, note_str, o["order_id"]),
+                        "UPDATE sim_orders SET rem_queue_shares=?, filled_shares=?, elapsed_sec=?, est_rem_sec=?, status=?, note=? WHERE order_id=?",
+                        (new_rem_q, new_filled, elapsed, est_sec, new_status, note_str, o["order_id"]),
                     )
 
             conn.commit()
@@ -2704,7 +2731,7 @@ def web_dashboard(request: Request, code: Optional[str] = None, state: Optional[
                             <div class="w-full bg-slate-900 rounded-full h-2.5 border border-slate-700 overflow-hidden">
                                 <div class="bg-sky-500 h-2.5 transition-all duration-500" style="width: ${pct}%"></div>
                             </div>
-                            <div class="text-[10px] ${o.note && o.note.includes('無法成交') ? 'text-amber-300 font-bold' : 'text-slate-400'} mt-0.5">${o.status==='QUEUED' && o.note ? o.note : ('前方剩餘: '+remQ.toLocaleString()+' 股 ('+pct+'%)')}</div>
+                            <div class="text-[10px] ${o.note && (o.note.includes('無法成交') || o.note.includes('沒人買')) ? 'text-amber-300 font-bold' : 'text-slate-400'} mt-0.5">${o.status==='QUEUED' && o.note ? o.note : ('前方剩餘: '+remQ.toLocaleString()+' 股 ('+pct+'%)')}</div>
                         </td>
                         <td class="p-1.5">已等 <b>${o.elapsed_sec}s</b><br><span class="text-amber-300">${o.est_rem_sec > 0 ? '預估剩 ~'+o.est_rem_sec+'s' : '-'}</span></td>
                         <td class="p-1.5">${statusBadge}</td>
